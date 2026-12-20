@@ -12,6 +12,7 @@
  */
 package org.openhab.core.items;
 
+import java.time.Instant;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -37,8 +38,16 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
+ * A group can derive future time series using its state aggregation function. Members without a received forecast
+ * contribute their current state; subsequent state updates recalculate the forecast. Forecast values are carried
+ * forward only within the common first-to-last timestamp coverage of forecasting members. Expired forecasts do not
+ * become constant contributions. Historical-only series are ignored.
+ * <p>
+ * Revisions replace the derived series, using {@code UNDEF} to invalidate previously published predictions outside
+ * the new coverage. Forecasts are held in memory and require fresh member updates after a restart or item replacement.
  *
  * @author Kai Kreuzer - Initial contribution
+ * @author Jacob Laursen - Future time series aggregation
  */
 @NonNullByDefault
 public class GroupItem extends GenericItem implements StateChangeListener, TimeSeriesListener, MetadataAwareItem {
@@ -50,6 +59,9 @@ public class GroupItem extends GenericItem implements StateChangeListener, TimeS
     protected @Nullable final Item baseItem;
     protected @Nullable GroupFunction function;
     protected final CopyOnWriteArrayList<Item> members;
+
+    private volatile @Nullable GroupTimeSeries forecast = new GroupTimeSeries();
+    private volatile boolean hasForecast;
 
     /**
      * Creates a plain GroupItem
@@ -89,6 +101,8 @@ public class GroupItem extends GenericItem implements StateChangeListener, TimeS
 
     @Override
     public void dispose() {
+        forecast = null;
+        hasForecast = false;
         super.dispose();
         // don't use #removeAllMembers here: the members keep the name of this group, so that the registry can collect
         // them again when this group is updated or re-added
@@ -190,6 +204,7 @@ public class GroupItem extends GenericItem implements StateChangeListener, TimeS
             genericItem.addGroupName(getName());
         }
         registerStateListener(item);
+        forecastChanged(this, null, Set.of());
     }
 
     private void registerStateListener(Item item) {
@@ -213,6 +228,7 @@ public class GroupItem extends GenericItem implements StateChangeListener, TimeS
             unregisterStateListener(old);
         }
         registerStateListener(newItem);
+        forecastChanged(this, null, Set.of());
     }
 
     /**
@@ -229,6 +245,7 @@ public class GroupItem extends GenericItem implements StateChangeListener, TimeS
             genericItem.removeGroupName(getName());
         }
         unregisterStateListener(item);
+        forecastChanged(this, null, Set.of());
     }
 
     /**
@@ -407,20 +424,68 @@ public class GroupItem extends GenericItem implements StateChangeListener, TimeS
         if (!oldState.equals(newState)) {
             sendGroupStateChangedEvent(item.getName(), newState, oldState, lastStateUpdate, lastStateChange);
         }
+        forecastChanged(item, null, Set.of());
     }
 
     @Override
     public void timeSeriesUpdated(Item item, TimeSeries timeSeries) {
-        logger.info("timeSeriesUpdated: item={}, timeSeries={}", item.toString(), timeSeries.toString());
-        // We need to keep track of future states of all child members,
-        // in order to always be able to recalculate.
-        // To consider: What if some child members don't have forecast policy?
-        // Does it even matter? Can we get future states from the event bus, or
-        // do we need to keep them here?
-        // Anwyway, create full timeline from all members and perform calculation for each change,
-        // then push this as a result as a new time series. Start with this.state which is valid now.
-        // Time series will become valid later. Continuously flush expired states to reclaim memory.
-        sendGroupTimeSeriesUpdatedEvent(item.getName(), timeSeries);
+        TimeSeries snapshot = new TimeSeries(timeSeries.getPolicy());
+        timeSeries.getStates().forEach(entry -> snapshot.add(entry.timestamp(), entry.state()));
+        forecastChanged(item, snapshot, Set.of());
+    }
+
+    // Identity distinguishes replaced items with the same name and forecasts from earlier lifecycle generations.
+    private void forecastChanged(Item member, @Nullable TimeSeries series, Set<GroupItem> visited) {
+        GroupTimeSeries forecast = this.forecast;
+        if (visited.contains(this) || forecast == null) {
+            return;
+        }
+        Set<GroupItem> path = new HashSet<>(visited);
+        path.add(this);
+        GroupFunction groupFunction = function;
+        Item baseItem = this.baseItem;
+        if (baseItem == null || groupFunction == null) {
+            // Forward structural groups synchronously so multiple paths cannot reorder a member's revisions.
+            for (TimeSeriesListener listener : timeSeriesListeners) {
+                if (listener instanceof GroupItem parent) {
+                    parent.forecastChanged(member, series, path);
+                }
+            }
+            return;
+        }
+        if (series != null && series.getEnd().isAfter(Instant.now())) {
+            hasForecast = true;
+        }
+        if (!hasForecast) {
+            return;
+        }
+        executeTimeSeriesTask(() -> {
+            if (forecast != this.forecast) { // NOPMD - Compare lifecycle identity.
+                return;
+            }
+            Set<Item> stateMembers = getStateMembers(getMembers());
+            if (member != this && stateMembers.stream().noneMatch(candidate -> candidate == member) // NOPMD - Identity.
+                    && (series != null || !getMembers(GroupItem.class::isInstance).contains(member))) {
+                return;
+            }
+            // A cyclic dependency between aggregating groups has no well-defined forecast.
+            if (getMembers(GroupItem.class::isInstance).contains(this)) {
+                stateMembers = Set.of();
+            }
+            Instant now = Instant.now();
+            forecast.retainMembers(stateMembers);
+            if (series != null && stateMembers.contains(member)) {
+                forecast.update(member, series, now);
+            }
+            ItemStateConverter converter = itemStateConverter;
+            if (converter != null) {
+                TimeSeries result = forecast.calculate(stateMembers, groupFunction, baseItem, converter, now);
+                if (result.size() > 0 && this.forecast == forecast) { // NOPMD - Compare lifecycle identity.
+                    applyTimeSeries(result);
+                    sendGroupTimeSeriesUpdatedEvent(member.getName(), result);
+                }
+            }
+        });
     }
 
     @Override
@@ -439,6 +504,15 @@ public class GroupItem extends GenericItem implements StateChangeListener, TimeS
             lastStateChange = now;
         }
         lastStateUpdate = now;
+    }
+
+    @Override
+    public void setItemStateConverter(@Nullable ItemStateConverter itemStateConverter) {
+        if (itemStateConverter != null && forecast == null) {
+            forecast = new GroupTimeSeries();
+        }
+        super.setItemStateConverter(itemStateConverter);
+        forecastChanged(this, null, Set.of());
     }
 
     @Override
@@ -517,6 +591,7 @@ public class GroupItem extends GenericItem implements StateChangeListener, TimeS
         if (baseItem instanceof MetadataAwareItem metadataAwareItem) {
             metadataAwareItem.addedMetadata(metadata);
         }
+        forecastChanged(this, null, Set.of());
     }
 
     @Override
@@ -524,6 +599,7 @@ public class GroupItem extends GenericItem implements StateChangeListener, TimeS
         if (baseItem instanceof MetadataAwareItem metadataAwareItem) {
             metadataAwareItem.updatedMetadata(oldMetadata, newMetadata);
         }
+        forecastChanged(this, null, Set.of());
     }
 
     @Override
@@ -531,5 +607,6 @@ public class GroupItem extends GenericItem implements StateChangeListener, TimeS
         if (baseItem instanceof MetadataAwareItem metadataAwareItem) {
             metadataAwareItem.removedMetadata(metadata);
         }
+        forecastChanged(this, null, Set.of());
     }
 }

@@ -26,13 +26,17 @@ import org.junit.jupiter.api.Test;
 import org.openhab.core.events.Event;
 import org.openhab.core.events.EventPublisher;
 import org.openhab.core.events.EventSubscriber;
+import org.openhab.core.items.GroupItem;
 import org.openhab.core.items.Item;
 import org.openhab.core.items.ItemRegistry;
 import org.openhab.core.items.events.ItemEventFactory;
 import org.openhab.core.items.events.ItemStateChangedEvent;
 import org.openhab.core.items.events.ItemStateUpdatedEvent;
 import org.openhab.core.items.events.ItemTimeSeriesUpdatedEvent;
+import org.openhab.core.library.items.NumberItem;
 import org.openhab.core.library.items.SwitchItem;
+import org.openhab.core.library.types.ArithmeticGroupFunction;
+import org.openhab.core.library.types.DecimalType;
 import org.openhab.core.library.types.OnOffType;
 import org.openhab.core.test.java.JavaOSGiTest;
 import org.openhab.core.types.TimeSeries;
@@ -44,6 +48,7 @@ import org.openhab.core.types.UnDefType;
  * @author Dennis Nobel - Initial contribution
  * @author Andre Fuechsel - extended with tag tests
  * @author Kai Kreuzer - added tests for all items changed cases
+ * @author Jacob Laursen - Group forecast event integration
  */
 @NonNullByDefault
 public class ItemUpdaterOSGiTest extends JavaOSGiTest {
@@ -162,6 +167,45 @@ public class ItemUpdaterOSGiTest extends JavaOSGiTest {
         // wait a second and make sure no other events have been sent
         Thread.sleep(1000);
         assertTrue(receivedEvents.isEmpty());
+    }
+
+    @Test
+    public void memberTimeSeriesProducesGroupTimeSeries() {
+        ((ItemRegistryImpl) itemRegistry).waitForCompletedAsyncActivationTasks();
+        GroupItem group = new GroupItem("total", new NumberItem("totalBase"), new ArithmeticGroupFunction.Sum());
+        NumberItem price = new NumberItem("price");
+        NumberItem fee = new NumberItem("fee");
+        price.addGroupName(group.getName());
+        fee.addGroupName(group.getName());
+        fee.setState(new DecimalType(2));
+        itemRegistry.add(group);
+        itemRegistry.add(price);
+        itemRegistry.add(fee);
+        try {
+            Instant start = Instant.now().plusSeconds(3600);
+            TimeSeries input = new TimeSeries(TimeSeries.Policy.REPLACE);
+            input.add(start, new DecimalType(3));
+            TimeSeries expected = new TimeSeries(TimeSeries.Policy.REPLACE);
+            expected.add(start, new DecimalType(5));
+            eventPublisher.post(ItemEventFactory.createTimeSeriesEvent(price.getName(), input, null));
+            waitForAssert(() -> assertTrue(receivedEvents.stream()
+                    .anyMatch(event -> event instanceof ItemTimeSeriesUpdatedEvent update
+                            && update.getItemName().equals(group.getName())
+                            && update.getTimeSeries().getPolicy() == TimeSeries.Policy.REPLACE
+                            && update.getTimeSeries().getStates().toList().equals(expected.getStates().toList()))));
+            receivedEvents.clear();
+            eventPublisher.post(ItemEventFactory.createStateEvent(fee.getName(), new DecimalType(4)));
+            TimeSeries revised = new TimeSeries(TimeSeries.Policy.REPLACE);
+            revised.add(start, new DecimalType(7));
+            waitForAssert(() -> assertTrue(receivedEvents.stream()
+                    .anyMatch(event -> event instanceof ItemTimeSeriesUpdatedEvent update
+                            && update.getItemName().equals(group.getName())
+                            && update.getTimeSeries().getStates().toList().equals(revised.getStates().toList()))));
+        } finally {
+            itemRegistry.remove(price.getName());
+            itemRegistry.remove(fee.getName());
+            itemRegistry.remove(group.getName());
+        }
     }
 
     @Test

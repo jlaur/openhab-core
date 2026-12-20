@@ -17,7 +17,7 @@ import org.openhab.core.types.TimeSeries;
 
 /**
  * <p>
- * This interface must be implemented by all classes that want to be notified about |@link TimeSeries} updates of an
+ * This interface must be implemented by all classes that want to be notified about {@link TimeSeries} updates of an
  * item.
  *
  * <p>
@@ -30,6 +30,8 @@ public interface TimeSeriesListener {
 
     /**
      * This method is called, if a time series update was sent to the item.
+     * {@link GenericItem} delivers updates asynchronously in submission order for each item. Callbacks for different
+     * items may run concurrently. Listeners must not modify the supplied series.
      *
      * @param item the item the timeseries was updated for
      * @param timeSeries the time series

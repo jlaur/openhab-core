@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.ExecutorService;
 
@@ -54,6 +55,7 @@ import org.slf4j.LoggerFactory;
  * @author Stefan Bußweiler - Migration to new ESH event concept
  * @author Jan N. Klug - Added time series support
  * @author Mark Herwege - Added setState override to restore all item state information
+ * @author Jacob Laursen - Ordered time series delivery
  */
 @NonNullByDefault
 public abstract class GenericItem implements ActiveItem {
@@ -61,6 +63,10 @@ public abstract class GenericItem implements ActiveItem {
     private final Logger logger = LoggerFactory.getLogger(GenericItem.class);
 
     private static final String ITEM_THREADPOOLNAME = "items";
+
+    private CompletableFuture<@Nullable Void> timeSeriesTasks = CompletableFuture.completedFuture(null);
+    private volatile boolean disposed;
+    private volatile long timeSeriesGeneration;
 
     protected @Nullable EventPublisher eventPublisher;
 
@@ -188,6 +194,11 @@ public abstract class GenericItem implements ActiveItem {
      * member order in case this item is exchanged in a group.
      */
     public void dispose() {
+        synchronized (this) {
+            disposed = true;
+            timeSeriesGeneration++;
+        }
+        this.timeSeriesListeners.clear();
         this.listeners.clear();
         this.eventPublisher = null;
         this.stateDescriptionService = null;
@@ -209,6 +220,9 @@ public abstract class GenericItem implements ActiveItem {
 
     public void setItemStateConverter(@Nullable ItemStateConverter itemStateConverter) {
         this.itemStateConverter = itemStateConverter;
+        if (itemStateConverter != null) {
+            disposed = false;
+        }
     }
 
     protected void internalSend(Command command, @Nullable String source) {
@@ -314,22 +328,43 @@ public abstract class GenericItem implements ActiveItem {
      * @param timeSeries new time series of this item
      */
     protected final void applyTimeSeries(TimeSeries timeSeries) {
-        // notify listeners
+        long generation = timeSeriesGeneration;
+        TimeSeries snapshot = new TimeSeries(timeSeries.getPolicy());
+        timeSeries.getStates().forEach(entry -> snapshot.add(entry.timestamp(), entry.state()));
         Set<TimeSeriesListener> clonedListeners = new CopyOnWriteArraySet<>(timeSeriesListeners);
-        ExecutorService pool = ThreadPoolManager.getPool(ITEM_THREADPOOLNAME);
-        clonedListeners.forEach(listener -> pool.execute(() -> {
-            try {
-                listener.timeSeriesUpdated(GenericItem.this, timeSeries);
-            } catch (Exception e) {
-                logger.warn("Failed notifying listener '{}' about time series update of item {}: {}", listener,
-                        GenericItem.this.getName(), e.getMessage(), e);
+        executeTimeSeriesTask(() -> {
+            for (TimeSeriesListener listener : clonedListeners) {
+                if (disposed || generation != timeSeriesGeneration || !timeSeriesListeners.contains(listener)) {
+                    continue;
+                }
+                try {
+                    listener.timeSeriesUpdated(GenericItem.this, snapshot);
+                } catch (Exception e) {
+                    logger.warn("Failed notifying listener '{}' about time series update of item {}: {}", listener,
+                            GenericItem.this.getName(), e.getMessage(), e);
+                }
             }
-        }));
+            EventPublisher publisher = this.eventPublisher;
+            if (!disposed && generation == timeSeriesGeneration && publisher != null) {
+                publisher.post(ItemEventFactory.createTimeSeriesUpdatedEvent(this.name, snapshot, null));
+            }
+        });
+    }
 
-        // send event
-        EventPublisher eventPublisher1 = this.eventPublisher;
-        if (eventPublisher1 != null) {
-            eventPublisher1.post(ItemEventFactory.createTimeSeriesUpdatedEvent(this.name, timeSeries, null));
+    // Keep revisions ordered without blocking an item thread or invoking listeners under a lock.
+    synchronized void executeTimeSeriesTask(Runnable task) {
+        if (!disposed) {
+            long generation = timeSeriesGeneration;
+            timeSeriesTasks = timeSeriesTasks.handleAsync((result, failure) -> {
+                if (!disposed && generation == timeSeriesGeneration) {
+                    try {
+                        task.run();
+                    } catch (Exception e) {
+                        logger.warn("Failed processing time series for item '{}': {}", name, e.getMessage(), e);
+                    }
+                }
+                return null;
+            }, ThreadPoolManager.getPool(ITEM_THREADPOOLNAME));
         }
     }
 

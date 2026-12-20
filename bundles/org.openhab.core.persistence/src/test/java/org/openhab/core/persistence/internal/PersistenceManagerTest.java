@@ -29,12 +29,15 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.jdt.annotation.NonNull;
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
@@ -51,6 +54,7 @@ import org.openhab.core.items.ItemNotFoundException;
 import org.openhab.core.items.ItemRegistry;
 import org.openhab.core.library.items.NumberItem;
 import org.openhab.core.library.items.StringItem;
+import org.openhab.core.library.types.ArithmeticGroupFunction;
 import org.openhab.core.library.types.DecimalType;
 import org.openhab.core.library.types.StringType;
 import org.openhab.core.persistence.FilterCriteria;
@@ -78,9 +82,7 @@ import org.openhab.core.scheduler.Scheduler;
 import org.openhab.core.scheduler.SchedulerRunnable;
 import org.openhab.core.service.ReadyMarker;
 import org.openhab.core.service.ReadyService;
-import org.openhab.core.types.State;
 import org.openhab.core.types.TimeSeries;
-import org.openhab.core.types.TimeSeries.Entry;
 import org.openhab.core.types.UnDefType;
 
 /**
@@ -89,6 +91,7 @@ import org.openhab.core.types.UnDefType;
  * @author Jan N. Klug - Initial contribution
  * @author Mark Herwege - Implement aliases
  * @author Michael Weger - Add tests for failed forecast queries
+ * @author Jacob Laursen - Group forecast persistence and replacement coverage
  */
 @NonNullByDefault
 @ExtendWith(MockitoExtension.class)
@@ -728,6 +731,50 @@ public class PersistenceManagerTest {
 
         // verify new restore future is properly created
         inOrder.verify(schedulerMock).at(any(SchedulerRunnable.class), eq(time5));
+    }
+
+    @Test
+    @Timeout(30)
+    public void persistsCalculatedGroupForecastAndConstantRevision() throws Exception {
+        TestModifiablePersistenceService service = spy(new TestModifiablePersistenceService());
+        manager.addPersistenceService(service);
+        GroupItem group = new GroupItem("total", new NumberItem("base"), new ArithmeticGroupFunction.Sum());
+        group.setItemStateConverter((state, item) -> Objects.requireNonNull(state));
+        NumberItem price = new NumberItem("price");
+        NumberItem fee = new NumberItem("fee");
+        fee.setState(new DecimalType(2));
+        group.addMember(price);
+        group.addMember(fee);
+        addConfiguration(TestModifiablePersistenceService.ID, List.of(new PersistenceItemConfig(group.getName())),
+                PersistenceStrategy.Globals.FORECAST, null);
+        when(schedulerMock.at(any(SchedulerRunnable.class), any(Instant.class))).thenAnswer(invocation -> {
+            ScheduledCompletableFuture<?> future = mock(ScheduledCompletableFuture.class);
+            when(future.getScheduledTime())
+                    .thenReturn(((Instant) invocation.getArgument(1)).atZone(ZoneId.systemDefault()));
+            return future;
+        });
+        LinkedBlockingQueue<TimeSeries> persisted = new LinkedBlockingQueue<>();
+        group.addTimeSeriesListener((item, series) -> {
+            manager.timeSeriesUpdated(item, series);
+            persisted.add(series);
+        });
+        Instant timestamp = Instant.now().plusSeconds(3600);
+        try {
+            TimeSeries input = new TimeSeries(TimeSeries.Policy.REPLACE);
+            input.add(timestamp, new DecimalType(3));
+            price.setTimeSeries(input);
+            assertNotNull(persisted.poll(10, TimeUnit.SECONDS));
+            assertEquals(new DecimalType(5), service.states.get(timestamp.atZone(ZoneId.systemDefault())));
+            fee.setState(new DecimalType(4));
+            assertNotNull(persisted.poll(10, TimeUnit.SECONDS));
+            assertEquals(new DecimalType(7), service.states.get(timestamp.atZone(ZoneId.systemDefault())));
+            verify(service).store(eq(group), eq(timestamp.atZone(ZoneId.systemDefault())), eq(new DecimalType(7)));
+            verify(schedulerMock, times(2)).at(any(SchedulerRunnable.class), eq(timestamp));
+        } finally {
+            group.dispose();
+            price.dispose();
+            fee.dispose();
+        }
     }
 
     @Test
