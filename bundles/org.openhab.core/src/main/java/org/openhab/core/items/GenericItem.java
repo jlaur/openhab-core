@@ -323,6 +323,12 @@ public abstract class GenericItem implements ActiveItem {
      * Classes overriding the {@link #setTimeSeries(TimeSeries)} method should call this method in order to actually set
      * the time series, inform listeners and send the event.
      * <p/>
+     * The series is copied before returning. Listener notification and the ordinary item time series updated event
+     * are submitted asynchronously in order for this item; this does not change its live state. Listeners registered
+     * after submission do not receive that update, and listeners removed before their callback are skipped. Disposal
+     * invalidates queued delivery; a callback already running may still finish. There is no ordering guarantee across
+     * different items.
+     * <p/>
      * A time series may only contain events that are compatible with the item's internal state.
      *
      * @param timeSeries new time series of this item

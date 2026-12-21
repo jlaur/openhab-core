@@ -31,7 +31,10 @@ public interface TimeSeriesListener {
     /**
      * This method is called, if a time series update was sent to the item.
      * {@link GenericItem} delivers updates asynchronously in submission order for each item. Callbacks for different
-     * items may run concurrently. Listeners must not modify the supplied series.
+     * items may run concurrently. Listeners must not modify the supplied series or block the shared item executor.
+     * Each callback receives the submitted update, not a complete retained forecast; its policy and interval must be
+     * respected when maintaining a cache. Removal or disposal skips callbacks that have not started; an already-running
+     * callback may still finish. An exception from one listener is logged and does not prevent delivery to the others.
      *
      * @param item the item the timeseries was updated for
      * @param timeSeries the time series

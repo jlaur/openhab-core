@@ -53,6 +53,10 @@ final class GroupTimeSeries {
         forecasts.keySet().retainAll(retained);
     }
 
+    /**
+     * Merges a series containing future entries, preserving cached values outside a replacement interval.
+     * Empty and historical-only updates do not change the cache, including historical-only corrections.
+     */
     void update(Item item, TimeSeries series, Instant now) {
         if (series.size() == 0 || !series.getEnd().isAfter(now)) {
             return;
@@ -128,11 +132,20 @@ final class GroupTimeSeries {
         return result;
     }
 
+    /**
+     * Drops published entries at or before {@code now} and member values no longer needed for future calculations.
+     * An empty member map records an expired forecast, distinct from a member that has never supplied one.
+     */
     void cleanup(Instant now) {
         published.headMap(now, true).clear();
         forecasts.values().forEach(states -> prune(states, now));
     }
 
+    /**
+     * Returns the earliest instant at which a retained value can be removed, or {@code null} if none remain.
+     * Published values expire at their own timestamps. A member value expires at its successor's timestamp;
+     * the final value expires at its own timestamp because coverage must not extend beyond it.
+     */
     @Nullable
     Instant nextExpiry() {
         Instant next = published.isEmpty() ? null : published.firstKey();

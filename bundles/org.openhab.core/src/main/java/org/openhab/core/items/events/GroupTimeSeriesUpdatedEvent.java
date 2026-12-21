@@ -17,9 +17,15 @@ import org.eclipse.jdt.annotation.Nullable;
 import org.openhab.core.types.TimeSeries;
 
 /**
- * {@link GroupTimeSeriesUpdatedEvent}s can be used to deliver group item time series updates through the openHAB event
- * bus.
- * Time series events must be created with the {@link ItemEventFactory}.
+ * Reports a changed derived group time series and the item that triggered recalculation.
+ * <p>
+ * {@link org.openhab.core.items.GroupItem} emits this event for a non-empty changed aggregate, including explicit
+ * {@code UNDEF} invalidations. Receiving a member series alone does not guarantee this event: unchanged results and
+ * calculations with no output are suppressed. Expiry cleanup does not emit it.
+ * <p>
+ * The group also delivers the result to time series listeners and emits an ordinary {@link ItemTimeSeriesUpdatedEvent}.
+ * Consumers subscribing to both event types must account for both notifications describing the same aggregate.
+ * This event does not indicate a live state change. Create instances through {@link ItemEventFactory}.
  *
  * @author Jacob Laursen - Initial contribution
  */
@@ -40,7 +46,7 @@ public class GroupTimeSeriesUpdatedEvent extends ItemTimeSeriesUpdatedEvent {
     }
 
     /**
-     * @return the name of the changed group member
+     * @return the name of the item that triggered recalculation, or the group's own name for group-level changes
      */
     public String getMemberName() {
         return this.memberName;

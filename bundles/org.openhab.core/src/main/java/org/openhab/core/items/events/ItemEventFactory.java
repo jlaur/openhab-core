@@ -419,14 +419,13 @@ public class ItemEventFactory extends AbstractEventFactory {
     }
 
     /**
-     * Creates a group item time series updated event.
+     * Creates an event describing a changed derived group time series.
      *
-     * @param groupName the name of the group to report the state update for
-     * @param member the name of the item that updated the group state
-     * @param timeSeries the time series
+     * @param groupName the name of the group whose time series changed
+     * @param member the item that triggered recalculation, or the group itself for group-level changes
+     * @param timeSeries the derived time series, including any explicit invalidations
      * @param source the name of the source identifying the sender (can be null)
      * @return the created group item time series update event
-     * @throws IllegalArgumentException if groupName or state is null
      */
     public static GroupTimeSeriesUpdatedEvent createGroupTimeSeriesUpdatedEvent(String groupName, String member,
             TimeSeries timeSeries, @Nullable String source) {

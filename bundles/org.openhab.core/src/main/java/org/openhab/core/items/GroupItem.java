@@ -45,14 +45,31 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * A group can derive future time series using its state aggregation function. Members without a received forecast
- * contribute their current state; subsequent state updates recalculate the forecast. Forecast values are carried
- * forward only within the common first-to-last timestamp coverage of forecasting members. Expired forecasts do not
- * become constant contributions. Historical-only series are ignored. Cleanup is scheduled for the next cached
- * value expiry, retaining a predecessor only while the member still has future forecast values.
+ * An item that groups members and optionally derives its state using a base item type and a group function.
  * <p>
- * Revisions replace the derived series, using {@code UNDEF} to invalidate previously published predictions outside
- * the new coverage. Forecasts are held in memory and require fresh member updates after a restart or item replacement.
+ * Groups with a base item and function also derive future time series using that function. At each future member
+ * timestamp within the common forecast coverage, the latest member values at or before that timestamp are combined.
+ * Values are carried forward between entries, but never beyond a forecasting member's final timestamp. Members
+ * without a received forecast contribute their current state; subsequent state updates recalculate the forecast.
+ * Expired forecasts do not become constant contributions. Empty and historical-only series are ignored; a mixed
+ * past/future series may supply a predecessor for future calculations, but no historical results are generated.
+ * <p>
+ * Member series with {@link TimeSeries.Policy#ADD} merge into the cache, replacing values at matching timestamps.
+ * {@link TimeSeries.Policy#REPLACE} first clears the supplied interval, including both boundaries; cached values
+ * outside that interval remain. Changed aggregates are published as replacement series, using {@code UNDEF} to
+ * invalidate previously published future predictions outside the new coverage. Unchanged aggregates are suppressed.
+ * Calculation uses state snapshots and does not update the live states of the members or group.
+ * <p>
+ * Member selection follows live state aggregation: groups with their own state contribute as members, while groups
+ * without a base item and function expose their descendants. Cyclic dependencies between aggregating groups do not
+ * produce valid forecasts. Results are converted to the base item's accepted state type and, for numbers, its unit.
+ * <p>
+ * Forecasts are held in memory and require fresh member updates after a restart or item replacement; persisted series
+ * are not loaded into this cache. Cleanup is scheduled for the next cached value expiry and runs through the group's
+ * ordered time series tasks, so executor congestion can delay it. A predecessor is retained only while the member
+ * still has future forecast values. Empty member entries preserve expiry information until the member is removed or the
+ * Group is
+ * disposed. Cleanup does not publish updates or change live states. Disposal cancels cleanup and releases the cache.
  *
  * @author Kai Kreuzer - Initial contribution
  * @author Jacob Laursen - Future time series aggregation
