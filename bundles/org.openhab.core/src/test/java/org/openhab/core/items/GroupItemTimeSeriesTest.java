@@ -13,7 +13,9 @@
 package org.openhab.core.items;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
 
+import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -21,6 +23,8 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
 
@@ -29,6 +33,7 @@ import org.eclipse.jdt.annotation.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.mockito.ArgumentCaptor;
 import org.openhab.core.internal.i18n.TestUnitProvider;
 import org.openhab.core.internal.items.ItemStateConverterImpl;
 import org.openhab.core.library.items.NumberItem;
@@ -247,6 +252,168 @@ class GroupItemTimeSeriesTest {
         }
         finished.get(10, TimeUnit.SECONDS);
         assertTrue(received.isEmpty());
+    }
+
+    @Test
+    void expiryCleanupRunsWithoutUpdatesAndRestartsForNewForecasts() throws Exception {
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        ScheduledFuture<?> firstCleanup = mock(ScheduledFuture.class);
+        ScheduledFuture<?> secondCleanup = mock(ScheduledFuture.class);
+        ScheduledFuture<?> thirdCleanup = mock(ScheduledFuture.class);
+        doReturn(firstCleanup, secondCleanup, thirdCleanup).when(scheduler).schedule(any(Runnable.class), anyLong(),
+                eq(TimeUnit.NANOSECONDS));
+        Clock clock = mock(Clock.class);
+        when(clock.instant()).thenReturn(start.minusSeconds(1));
+        GroupItem group = new GroupItem("total", new NumberItem("base"), new ArithmeticGroupFunction.Sum(), scheduler,
+                clock);
+        items.add(group);
+        group.setItemStateConverter(new ItemStateConverterImpl(new TestUnitProvider()));
+        NumberItem price = number("price", 99);
+        group.addMember(price);
+        BlockingQueue<TimeSeries> received = listen(group);
+        group.timeSeriesUpdated(price, series(1, 2));
+        drain(group);
+        assertNotNull(received.poll());
+        ArgumentCaptor<Runnable> cleanup = ArgumentCaptor.forClass(Runnable.class);
+        verify(scheduler).schedule(cleanup.capture(), anyLong(), eq(TimeUnit.NANOSECONDS));
+        Runnable firstCallback = cleanup.getValue();
+        verify(scheduler).schedule(any(Runnable.class), eq(TimeUnit.SECONDS.toNanos(1)), eq(TimeUnit.NANOSECONDS));
+
+        // Unchanged updates must not create additional cleanup jobs.
+        group.timeSeriesUpdated(price, series(1, 2));
+        drain(group);
+        verify(scheduler).schedule(any(Runnable.class), anyLong(), eq(TimeUnit.NANOSECONDS));
+
+        when(clock.instant()).thenReturn(start.plusSeconds(1));
+        firstCallback.run();
+        drain(group);
+        verify(scheduler, times(2)).schedule(cleanup.capture(), anyLong(), eq(TimeUnit.NANOSECONDS));
+        Runnable secondCallback = cleanup.getValue();
+        verify(scheduler).schedule(any(Runnable.class), eq(TimeUnit.SECONDS.toNanos(59)), eq(TimeUnit.NANOSECONDS));
+
+        when(clock.instant()).thenReturn(start.plusSeconds(60));
+        secondCallback.run();
+        drain(group);
+        verify(scheduler, times(2)).schedule(any(Runnable.class), anyLong(), eq(TimeUnit.NANOSECONDS));
+        assertTrue(received.isEmpty(), "Expiry cleanup must not publish a new series");
+
+        TimeSeries refreshed = new TimeSeries(TimeSeries.Policy.REPLACE);
+        refreshed.add(start.plusSeconds(120), new DecimalType(3));
+        group.timeSeriesUpdated(price, refreshed);
+        drain(group);
+        assertNotNull(received.poll());
+        verify(scheduler, times(3)).schedule(cleanup.capture(), anyLong(), eq(TimeUnit.NANOSECONDS));
+        Runnable thirdCallback = cleanup.getValue();
+
+        // A callback from an earlier cleanup must not take ownership of the new timer.
+        secondCallback.run();
+        drain(group);
+        verify(scheduler, times(3)).schedule(any(Runnable.class), anyLong(), eq(TimeUnit.NANOSECONDS));
+        group.dispose();
+        verify(thirdCleanup).cancel(false);
+        thirdCallback.run();
+        verify(scheduler, times(3)).schedule(any(Runnable.class), anyLong(), eq(TimeUnit.NANOSECONDS));
+    }
+
+    @Test
+    void updatesRescheduleChangedExpiryAndInvalidateOldCallback() throws Exception {
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        ScheduledFuture<?> firstCleanup = mock(ScheduledFuture.class);
+        ScheduledFuture<?> secondCleanup = mock(ScheduledFuture.class);
+        ScheduledFuture<?> thirdCleanup = mock(ScheduledFuture.class);
+        doReturn(firstCleanup, secondCleanup, thirdCleanup).when(scheduler).schedule(any(Runnable.class), anyLong(),
+                eq(TimeUnit.NANOSECONDS));
+        Clock clock = mock(Clock.class);
+        when(clock.instant()).thenReturn(start.minusSeconds(1));
+        GroupItem group = new GroupItem("total", new NumberItem("base"), new ArithmeticGroupFunction.Sum(), scheduler,
+                clock);
+        items.add(group);
+        group.setItemStateConverter(new ItemStateConverterImpl(new TestUnitProvider()));
+        NumberItem price = number("price", 99);
+        group.addMember(price);
+        group.timeSeriesUpdated(price, series(1, 2));
+        drain(group);
+        ArgumentCaptor<Runnable> cleanup = ArgumentCaptor.forClass(Runnable.class);
+        verify(scheduler).schedule(cleanup.capture(), eq(TimeUnit.SECONDS.toNanos(1)), eq(TimeUnit.NANOSECONDS));
+        Runnable oldCallback = cleanup.getValue();
+
+        TimeSeries earlier = new TimeSeries(TimeSeries.Policy.ADD);
+        earlier.add(start.minusMillis(500), new DecimalType(3));
+        group.timeSeriesUpdated(price, earlier);
+        drain(group);
+        verify(firstCleanup).cancel(false);
+        verify(scheduler).schedule(any(Runnable.class), eq(TimeUnit.MILLISECONDS.toNanos(500)),
+                eq(TimeUnit.NANOSECONDS));
+        oldCallback.run();
+        drain(group);
+        verify(scheduler, times(2)).schedule(any(Runnable.class), anyLong(), eq(TimeUnit.NANOSECONDS));
+        verify(secondCleanup, never()).cancel(anyBoolean());
+
+        when(clock.instant()).thenReturn(start.plusSeconds(1));
+        group.timeSeriesUpdated(price, series(1, 2));
+        drain(group);
+        verify(secondCleanup).cancel(false);
+        verify(scheduler).schedule(any(Runnable.class), eq(TimeUnit.SECONDS.toNanos(59)), eq(TimeUnit.NANOSECONDS));
+        verify(scheduler, times(3)).schedule(any(Runnable.class), anyLong(), eq(TimeUnit.NANOSECONDS));
+    }
+
+    @Test
+    void cleanupCallbackFromDisposedGroupCannotAffectReinitializedGroup() throws Exception {
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        ScheduledFuture<?> firstCleanup = mock(ScheduledFuture.class);
+        ScheduledFuture<?> secondCleanup = mock(ScheduledFuture.class);
+        doReturn(firstCleanup, secondCleanup).when(scheduler).schedule(any(Runnable.class), anyLong(),
+                eq(TimeUnit.NANOSECONDS));
+        Clock clock = mock(Clock.class);
+        when(clock.instant()).thenReturn(start.minusSeconds(1));
+        GroupItem group = new GroupItem("total", new NumberItem("base"), new ArithmeticGroupFunction.Sum(), scheduler,
+                clock);
+        items.add(group);
+        group.setItemStateConverter(new ItemStateConverterImpl(new TestUnitProvider()));
+        NumberItem price = number("price", 99);
+        group.addMember(price);
+        group.timeSeriesUpdated(price, series(1, 2));
+        drain(group);
+        ArgumentCaptor<Runnable> cleanup = ArgumentCaptor.forClass(Runnable.class);
+        verify(scheduler).schedule(cleanup.capture(), anyLong(), eq(TimeUnit.NANOSECONDS));
+        Runnable oldCallback = cleanup.getValue();
+        group.dispose();
+        verify(firstCleanup).cancel(false);
+
+        group.setItemStateConverter(new ItemStateConverterImpl(new TestUnitProvider()));
+        group.addMember(price);
+        group.timeSeriesUpdated(price, series(3, 4));
+        drain(group);
+        oldCallback.run();
+        drain(group);
+        verify(scheduler, times(2)).schedule(any(Runnable.class), anyLong(), eq(TimeUnit.NANOSECONDS));
+        verify(secondCleanup, never()).cancel(anyBoolean());
+    }
+
+    @Test
+    void failedCalculationStillSchedulesExpiryCleanup() throws Exception {
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        doReturn(mock(ScheduledFuture.class)).when(scheduler).schedule(any(Runnable.class), anyLong(),
+                eq(TimeUnit.NANOSECONDS));
+        Clock clock = mock(Clock.class);
+        when(clock.instant()).thenReturn(start.minusSeconds(1));
+        GroupItem group = new GroupItem("total", new NumberItem("base"), new ArithmeticGroupFunction.Sum(), scheduler,
+                clock);
+        items.add(group);
+        group.setItemStateConverter((state, item) -> {
+            throw new IllegalArgumentException("Conversion failed");
+        });
+        NumberItem price = number("price", 99);
+        group.addMember(price);
+        group.timeSeriesUpdated(price, series(1, 2));
+        drain(group);
+        ArgumentCaptor<Runnable> cleanup = ArgumentCaptor.forClass(Runnable.class);
+        verify(scheduler).schedule(cleanup.capture(), anyLong(), eq(TimeUnit.NANOSECONDS));
+
+        when(clock.instant()).thenReturn(start.plusSeconds(60));
+        cleanup.getValue().run();
+        drain(group);
+        verify(scheduler).schedule(any(Runnable.class), anyLong(), eq(TimeUnit.NANOSECONDS));
     }
 
     private GroupItem group(String name) {

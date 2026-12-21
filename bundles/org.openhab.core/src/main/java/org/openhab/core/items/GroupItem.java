@@ -12,6 +12,8 @@
  */
 package org.openhab.core.items;
 
+import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
@@ -20,13 +22,18 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
+import org.openhab.core.common.ThreadPoolManager;
 import org.openhab.core.events.EventPublisher;
 import org.openhab.core.items.events.ItemEventFactory;
 import org.openhab.core.service.CommandDescriptionService;
@@ -41,7 +48,8 @@ import org.slf4j.LoggerFactory;
  * A group can derive future time series using its state aggregation function. Members without a received forecast
  * contribute their current state; subsequent state updates recalculate the forecast. Forecast values are carried
  * forward only within the common first-to-last timestamp coverage of forecasting members. Expired forecasts do not
- * become constant contributions. Historical-only series are ignored.
+ * become constant contributions. Historical-only series are ignored. Cleanup is scheduled for the next cached
+ * value expiry, retaining a predecessor only while the member still has future forecast values.
  * <p>
  * Revisions replace the derived series, using {@code UNDEF} to invalidate previously published predictions outside
  * the new coverage. Forecasts are held in memory and require fresh member updates after a restart or item replacement.
@@ -62,6 +70,12 @@ public class GroupItem extends GenericItem implements StateChangeListener, TimeS
 
     private volatile @Nullable GroupTimeSeries forecast = new GroupTimeSeries();
     private volatile boolean hasForecast;
+    private final ScheduledExecutorService forecastScheduler;
+    private final Clock forecastClock;
+    // Guarded by this; cache access remains confined to ordered time series tasks.
+    private @Nullable ScheduledFuture<?> forecastCleanup;
+    private @Nullable Instant forecastCleanupTime;
+    private long forecastCleanupGeneration;
 
     /**
      * Creates a plain GroupItem
@@ -85,7 +99,14 @@ public class GroupItem extends GenericItem implements StateChangeListener, TimeS
      * @param function function to calculate group status out of member status
      */
     public GroupItem(String name, @Nullable Item baseItem, @Nullable GroupFunction function) {
+        this(name, baseItem, function, ThreadPoolManager.getScheduledPool("group-forecast"), Clock.systemUTC());
+    }
+
+    GroupItem(String name, @Nullable Item baseItem, @Nullable GroupFunction function,
+            ScheduledExecutorService forecastScheduler, Clock forecastClock) {
         super(TYPE, name);
+        this.forecastScheduler = forecastScheduler;
+        this.forecastClock = forecastClock;
 
         // we only allow GroupItem with BOTH, baseItem AND function set, or NONE of them set
         if (baseItem == null || function == null) {
@@ -101,8 +122,17 @@ public class GroupItem extends GenericItem implements StateChangeListener, TimeS
 
     @Override
     public void dispose() {
-        forecast = null;
-        hasForecast = false;
+        synchronized (this) {
+            forecast = null;
+            hasForecast = false;
+            forecastCleanupGeneration++;
+            ScheduledFuture<?> cleanup = forecastCleanup;
+            if (cleanup != null) {
+                cleanup.cancel(false);
+                forecastCleanup = null;
+                forecastCleanupTime = null;
+            }
+        }
         super.dispose();
         // don't use #removeAllMembers here: the members keep the name of this group, so that the registry can collect
         // them again when this group is updated or re-added
@@ -453,7 +483,7 @@ public class GroupItem extends GenericItem implements StateChangeListener, TimeS
             }
             return;
         }
-        if (series != null && series.getEnd().isAfter(Instant.now())) {
+        if (series != null && series.getEnd().isAfter(forecastClock.instant())) {
             hasForecast = true;
         }
         if (!hasForecast) {
@@ -472,20 +502,57 @@ public class GroupItem extends GenericItem implements StateChangeListener, TimeS
             if (getMembers(GroupItem.class::isInstance).contains(this)) {
                 stateMembers = Set.of();
             }
-            Instant now = Instant.now();
+            Instant now = forecastClock.instant();
             forecast.retainMembers(stateMembers);
             if (series != null && stateMembers.contains(member)) {
                 forecast.update(member, series, now);
             }
-            ItemStateConverter converter = itemStateConverter;
-            if (converter != null) {
-                TimeSeries result = forecast.calculate(stateMembers, groupFunction, baseItem, converter, now);
-                if (result.size() > 0 && this.forecast == forecast) { // NOPMD - Compare lifecycle identity.
-                    applyTimeSeries(result);
-                    sendGroupTimeSeriesUpdatedEvent(member.getName(), result);
+            try {
+                ItemStateConverter converter = itemStateConverter;
+                if (converter != null) {
+                    TimeSeries result = forecast.calculate(stateMembers, groupFunction, baseItem, converter, now);
+                    if (result.size() > 0 && this.forecast == forecast) { // NOPMD - Compare lifecycle identity.
+                        applyTimeSeries(result);
+                        sendGroupTimeSeriesUpdatedEvent(member.getName(), result);
+                    }
                 }
+            } finally {
+                scheduleForecastCleanup(forecast);
             }
         });
+    }
+
+    private synchronized void scheduleForecastCleanup(GroupTimeSeries expected) {
+        if (forecast != expected) { // NOPMD - Compare lifecycle identity.
+            return;
+        }
+        Instant next = expected.nextExpiry();
+        if (Objects.equals(next, forecastCleanupTime)) {
+            return;
+        }
+        long generation = ++forecastCleanupGeneration;
+        ScheduledFuture<?> cleanup = forecastCleanup;
+        if (cleanup != null) {
+            cleanup.cancel(false);
+            forecastCleanup = null;
+        }
+        forecastCleanupTime = next;
+        if (next != null) {
+            Duration delay = Duration.between(forecastClock.instant(), next);
+            // Rearm only after the ordered cleanup finishes, so a busy item executor cannot accumulate timer tasks.
+            forecastCleanup = forecastScheduler.schedule(() -> executeTimeSeriesTask(() -> {
+                synchronized (this) {
+                    if (forecast != expected // NOPMD - Lifecycle identity.
+                            || generation != forecastCleanupGeneration) {
+                        return;
+                    }
+                    forecastCleanup = null;
+                    forecastCleanupTime = null;
+                }
+                expected.cleanup(forecastClock.instant());
+                scheduleForecastCleanup(expected);
+            }), TimeUnit.NANOSECONDS.convert(delay), TimeUnit.NANOSECONDS);
+        }
     }
 
     @Override

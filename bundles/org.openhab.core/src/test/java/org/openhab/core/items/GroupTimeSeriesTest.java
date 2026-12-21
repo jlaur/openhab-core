@@ -121,6 +121,60 @@ class GroupTimeSeriesTest {
     }
 
     @Test
+    void cleanupReleasesExpiredValuesWithoutTurningMembersIntoConstants() {
+        first.setState(new DecimalType(999));
+        second.setState(DecimalType.ZERO);
+        update(first, 10, 1, 20, 2);
+        calculate();
+        assertNotNull(forecast.nextExpiry());
+
+        forecast.cleanup(NOW.plusSeconds(20));
+        assertNull(forecast.nextExpiry());
+        forecast.cleanup(NOW.plusSeconds(30));
+        update(second, 40, 10, 50, 20);
+        assertEquals(0, forecast.calculate(Set.of(first, second), new ArithmeticGroupFunction.Sum(), base, converter,
+                NOW.plusSeconds(30)).size());
+
+        update(first, 40, 1, 50, 2);
+        assertSeries(forecast.calculate(Set.of(first, second), new ArithmeticGroupFunction.Sum(), base, converter,
+                NOW.plusSeconds(30)), 40, 11, 50, 22);
+    }
+
+    @Test
+    void cleanupRetainsPredecessorUntilLastForecastExpires() {
+        second.setState(DecimalType.ZERO);
+        update(first, 10, 1, 30, 3);
+        calculate();
+        forecast.cleanup(NOW.plusSeconds(15));
+        assertNotNull(forecast.nextExpiry());
+
+        update(second, 20, 10, 30, 20);
+        assertSeries(forecast.calculate(Set.of(first, second), new ArithmeticGroupFunction.Sum(), base, converter,
+                NOW.plusSeconds(15)), 20, 11, 30, 23);
+        forecast.cleanup(NOW.plusSeconds(30));
+        assertNull(forecast.nextExpiry());
+    }
+
+    @Test
+    void nextExpiryTracksMemberSuccessorsAndPublishedValues() {
+        assertNull(forecast.nextExpiry());
+        update(first, 10, 1, 20, 2, 30, 3);
+        assertEquals(NOW.plusSeconds(20), forecast.nextExpiry());
+        calculate();
+        assertEquals(NOW.plusSeconds(10), forecast.nextExpiry());
+        forecast.cleanup(NOW.plusSeconds(10));
+        assertEquals(NOW.plusSeconds(20), forecast.nextExpiry());
+        forecast.cleanup(NOW.plusSeconds(20));
+        assertEquals(NOW.plusSeconds(30), forecast.nextExpiry());
+        forecast.cleanup(NOW.plusSeconds(30));
+        assertNull(forecast.nextExpiry());
+        update(second, 40, 4);
+        assertEquals(NOW.plusSeconds(40), forecast.nextExpiry());
+        forecast.retainMembers(Set.of(first));
+        assertNull(forecast.nextExpiry());
+    }
+
+    @Test
     void suppressesUnchangedSeries() {
         update(first, 10, 1, 20, 2);
         calculate();

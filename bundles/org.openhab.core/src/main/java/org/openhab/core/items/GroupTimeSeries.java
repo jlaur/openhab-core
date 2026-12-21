@@ -27,6 +27,7 @@ import java.util.TreeSet;
 import javax.measure.Unit;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
+import org.eclipse.jdt.annotation.Nullable;
 import org.openhab.core.library.items.NumberItem;
 import org.openhab.core.library.items.StringItem;
 import org.openhab.core.library.types.DecimalType;
@@ -67,7 +68,7 @@ final class GroupTimeSeries {
 
     TimeSeries calculate(Set<Item> members, GroupFunction function, Item baseItem, ItemStateConverter converter,
             Instant now) {
-        published.headMap(now, true).clear();
+        cleanup(now);
         Instant begin = Instant.MIN;
         Instant end = Instant.MAX;
         Set<Instant> timestamps = new TreeSet<>();
@@ -75,8 +76,13 @@ final class GroupTimeSeries {
         members.forEach(member -> currentStates.put(member, member.getState()));
         boolean hasForecast = false;
         for (NavigableMap<Instant, State> states : forecasts.values()) {
-            prune(states, now);
             hasForecast = true;
+            if (states.isEmpty()) {
+                // An expired forecast still limits coverage; it must not become a constant contribution.
+                begin = Instant.MAX;
+                end = Instant.MIN;
+                continue;
+            }
             begin = begin.isAfter(states.firstKey()) ? begin : states.firstKey();
             end = end.isBefore(states.lastKey()) ? end : states.lastKey();
             timestamps.addAll(states.tailMap(now, false).keySet());
@@ -122,7 +128,35 @@ final class GroupTimeSeries {
         return result;
     }
 
+    void cleanup(Instant now) {
+        published.headMap(now, true).clear();
+        forecasts.values().forEach(states -> prune(states, now));
+    }
+
+    @Nullable
+    Instant nextExpiry() {
+        Instant next = published.isEmpty() ? null : published.firstKey();
+        for (NavigableMap<Instant, State> states : forecasts.values()) {
+            if (!states.isEmpty()) {
+                // The first value is needed until its successor, or until its own timestamp for a singleton.
+                Instant expiry = states.size() == 1 ? states.firstKey() : states.higherKey(states.firstKey());
+                if (next == null || expiry.isBefore(next)) {
+                    next = expiry;
+                }
+            }
+        }
+        return next;
+    }
+
     private void prune(NavigableMap<Instant, State> states, Instant now) {
+        if (states.isEmpty()) {
+            return;
+        }
+        if (!states.lastKey().isAfter(now)) {
+            // Keep the member entry as an expiry marker without retaining its last state.
+            states.clear();
+            return;
+        }
         NavigableMap<Instant, State> past = states.headMap(now, true);
         if (!past.isEmpty()) {
             past.headMap(past.lastKey(), false).clear();
